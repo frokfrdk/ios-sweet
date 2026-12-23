@@ -2,7 +2,7 @@
 """Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
+address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--sunfish] [--scale2[=WxH]]
 """
 import hashlib, os, struct, sys
 
@@ -31,6 +31,22 @@ GICR, GICR_SIZE = 0x17a60000, 0x100000
 FB, FB_SIZE = 0x9c000000, 0x1700000
 SWEET_ECID = 0x5357454554000001  # 'SWEET' + 1, synthetic
 FB_W, FB_H, FB_STRIDE = 1080, 2400, 1080 * 4
+# --sunfish (Pixel 4a): same SoC, same splash address and the same --highmem window
+# (live /memory: 0x80000000 + 3 GiB and 0x140000000 + 0xbcc00000, both ending at
+# 0x1fcc00000); only the panel differs: sofef01, 1080x2340.
+SUNFISH_FB_H = 2340
+# --scale2[=WxH]: render @2x instead of @3x (fewer pixels for CoreAnimation's CPU
+# renderer); the kernel scales the canvas to the panel. Default 828x1792 = the
+# iPhone XR/11 screen (414x896 pt): a real @2x screen class. 750x1624 (the iPhone X
+# points at @2x) has no UIKit status bar visual provider: red "rdar:45025538" bar.
+# MobileGestalt caches screen facts per IOPlatformUUID, so each canvas gets its own
+# synthetic ECID (the other modes' caches stay valid for switching back).
+SCALE2_CANVASES = {(750, 1624): SWEET_ECID + 1, (828, 1792): SWEET_ECID + 3}
+SCALE2_DEFAULT = (828, 1792)
+# /product overrides per canvas. Boot F2 (828x1792 with the iPhone X's artwork identity:
+# subtype 2436, scale factor 3) still had no status bar provider: UIKit's Split828 wants
+# the iPhone XR/11 artwork class. (ECID ...03 was F2's; ...04 drops that cached identity.)
+SCALE2_PRODUCT = {(828, 1792): {'artwork-device-subtype': 1792, 'artwork-scale-factor': 2}}
 # Internal UFS host (ufshc@1d84000 "ufs_mem"); QEMU virt has none
 UFS, UFS_SIZE = 0x01d84000, 0x3000
 TIMEBASE = 19200000
@@ -74,7 +90,8 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False):
+def build(seed=None, qemu=False, highmem=False, fb_h=FB_H, scale2=None):
+    """scale2: None (@3x, 1125x2436) or a (w, h) canvas from SCALE2_CANVASES (@2x)."""
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     # Carve the panic log off the top so the kernel never allocates over it.
@@ -105,13 +122,13 @@ def build(seed=None, qemu=False, highmem=False):
         # from /chosen, the pixel size from IOMobileFramebuffer. Scale 0 makes
         # SpringBoard's FBSDisplayMode "infxinf@0x" invalid. 1080x2400 @3x =
         # 360x800 points (like iPhone X class devices).
-        ('display-scale', u32(3)),
+        ('display-scale', u32(2 if scale2 else 3)),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and
         # migrates on every boot. Synthetic ECID (not the phone's); chip-id
         # of the A11 that the iPhone X userland expects.
-        ('unique-chip-id', struct.pack('<Q', SWEET_ECID)),
+        ('unique-chip-id', struct.pack('<Q', SCALE2_CANVASES[scale2] if scale2 else SWEET_ECID)),
         ('chip-id', u32(0x8015)),
         # Security status as on a dev-fused, undemoted board (tuple 0,0,1,1):
         # MobileGestalt reads these from /chosen, and mobileactivationd's
@@ -185,15 +202,15 @@ def build(seed=None, qemu=False, highmem=False):
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(1125)),
-            ('canvas-height', u32(2436)),
+            ('canvas-width', u32(scale2[0] if scale2 else 1125)),
+            ('canvas-height', u32(scale2[1] if scale2 else 2436)),
         ])])
 
     fbcon = node('sweet-fbcon', [
         ph(),
         ('reg', u64(FB, FB_SIZE)),
         ('width', u32(FB_W)),
-        ('height', u32(FB_H)),
+        ('height', u32(fb_h)),
         ('stride', u32(FB_STRIDE)),
     ])
 
@@ -220,6 +237,9 @@ def build(seed=None, qemu=False, highmem=False):
     ])
 
     product_props = d22ap_product()
+    overrides = SCALE2_PRODUCT.get(scale2, {}) if scale2 else {}
+    if product_props and overrides:
+        product_props = [(k, u32(overrides[k]) if k in overrides else v) for k, v in product_props]
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     # Panic log region. /pram reg = <phys size>; it sits just above the
@@ -242,7 +262,10 @@ def build(seed=None, qemu=False, highmem=False):
 
 
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv)
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
+                 fb_h=SUNFISH_FB_H if '--sunfish' in sys.argv else FB_H,
+                 scale2=next((tuple(int(v) for v in a.split('=', 1)[1].split('x')) if '=' in a
+                              else SCALE2_DEFAULT for a in sys.argv if a.startswith('--scale2')), None))
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:
