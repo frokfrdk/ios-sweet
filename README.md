@@ -1,3 +1,7 @@
+# DISCLAIMER - THIS IS FULLY AI GENERATED SLUDGE THAT WAS MADE FOR A VIDEO ON MY YOUTUBE CHANNEL. I HAVE NOT CHECKED THE CODE AT ALL AND EVERYTHING WRITTEN BELOW WAS ALSO DONE WITH CLAUDE. PROCEED WITH THE CLANKER CODE AT YOUR OWN RISK.
+
+----------------------------------------------------------------
+
 # ios-sweet for the Pixel 4a
 
 **Apple's iOS 16 running on a Google Pixel 4a, with the interface drawn on the GPU.**
